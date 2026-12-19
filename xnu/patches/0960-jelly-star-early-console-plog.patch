@@ -163,13 +163,14 @@ index 0000000..d40d620
 +#endif /* SWEET && JELLY_STAR */
 diff --git a/osfmk/arm64/jelly_plog.h b/osfmk/arm64/jelly_plog.h
 new file mode 100644
-index 0000000..bfd6ef3
+index 0000000..599ecea
 --- /dev/null
 +++ b/osfmk/arm64/jelly_plog.h
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,31 @@
 +#ifndef _ARM64_JELLY_PLOG_H_
 +#define _ARM64_JELLY_PLOG_H_
 +
++#include <pexpert/arm64/board_config.h>
 +#include <stdint.h>
 +
 +/*
