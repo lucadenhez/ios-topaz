@@ -1,0 +1,390 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 178ac71..2218316 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -539,11 +539,303 @@ sweet_ufs_close(__unused dev_t dev, __unused int flags, __unused int devtype, __
+ 	return 0;
+ }
+ 
++#if defined(JELLY_STAR)
++/*
++ * jellyz: the iOS root as a compressed, read-only image stored inside a GPT
++ * partition (on the Jelly Star: the unallocated tail of "super", past
++ * Android's last logical-partition extent). Boot-args: ufsroot=super
++ * jellyzoff=<4 KiB block offset of the image inside the partition>.
++ * Layout at that offset (little endian):
++ *   header (4 KiB): "JELLYZ01" | u32 version 1 | u32 chunk bytes
++ *                   | u64 image bytes | u64 chunk count | u64 index offset
++ *   index: u64 offset[count + 1], byte offsets from the header; chunk i is
++ *          offset[i+1] - offset[i] bytes: 0 = all zero, == chunk = stored,
++ *          else zlib
++ * The BSD disk ufsroot0 is then the decompressed image. Writes (journal,
++ * /private/var) go to a RAM overlay and are lost at reset: nothing is ever
++ * written to the flash.
++ */
++#include <libkern/zlib.h>
++
++#define JZ_PAGE         4096u
++#define JZ_CACHE        64u
++#define JZ_BUCKETS      (1u << 16)
++#define JZ_MIN_SUPER_BLOCK 1359653ull   /* super: 4 KiB block after Android's last extent */
++
++struct jz_ov {
++	uint64_t pg;
++	struct jz_ov *next;
++	uint8_t *data;
++};
++
++static struct {
++	bool on;
++	uint64_t base;          /* byte offset of the header inside the partition */
++	uint32_t chunk;
++	uint64_t image_bytes, nchunks;
++	uint64_t *index;
++	uint8_t *zbuf;
++	uint8_t *cache[JZ_CACHE];
++	uint64_t tag[JZ_CACHE];
++	struct jz_ov **bucket;
++	uint64_t ov_pages, ov_max;
++	z_stream zs;
++	uint64_t reads, misses;
++} jz;
++
++static uint8_t jz_arena[256 * 1024];
++static size_t jz_arena_used;
++
++static voidpf
++jz_zalloc(__unused voidpf opaque, uInt items, uInt size)
++{
++	size_t n = ((size_t)items * size + 15) & ~(size_t)15;
++	if (jz_arena_used + n > sizeof(jz_arena)) {
++		return Z_NULL;
++	}
++	void *p = &jz_arena[jz_arena_used];
++	jz_arena_used += n;
++	return p;
++}
++
++static void
++jz_zfree(__unused voidpf opaque, __unused voidpf p)
++{
++}
++
++/* Read len bytes at byte offset off of the partition. Lock held. */
++static int
++jz_read(uint64_t off, void *dst, uint32_t len)
++{
++	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
++	if (off > part_bytes || len > part_bytes - off) {
++		return EINVAL;
++	}
++	for (uint32_t done = 0; done < len;) {
++		uint64_t pos = off + done;
++		uint64_t lba = pos / UFS_BLOCK;
++		uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
++		uint32_t want = MIN(len - done, BOUNCE_SIZE - skip);
++		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
++		int error = ufs_read_blocks(su.first_block + lba, blocks);
++		if (error) {
++			return error;
++		}
++		memcpy((uint8_t *)dst + done, (const uint8_t *)(su.dma + DMA_BOUNCE) + skip, want);
++		done += want;
++	}
++	return 0;
++}
++
++/* The decompressed chunk holding image byte offset pos. Lock held. */
++static const uint8_t *
++jz_chunk(uint64_t ci, int *err)
++{
++	uint32_t slot = (uint32_t)(ci % JZ_CACHE);
++	jz.reads++;
++	if (jz.tag[slot] == ci + 1) {
++		return jz.cache[slot];
++	}
++	jz.misses++;
++	uint8_t *out = jz.cache[slot];
++	jz.tag[slot] = 0;
++	uint64_t a = jz.index[ci], b = jz.index[ci + 1];
++	uint64_t clen = b - a;
++	if (b < a || clen > jz.chunk) {
++		*err = EIO;
++		return NULL;
++	}
++	if (clen == 0) {
++		bzero(out, jz.chunk);
++	} else if (clen == jz.chunk) {
++		if ((*err = jz_read(jz.base + a, out, jz.chunk))) {
++			return NULL;
++		}
++	} else {
++		if ((*err = jz_read(jz.base + a, jz.zbuf, (uint32_t)clen))) {
++			return NULL;
++		}
++		inflateReset(&jz.zs);
++		jz.zs.next_in = jz.zbuf;
++		jz.zs.avail_in = (uInt)clen;
++		jz.zs.next_out = out;
++		jz.zs.avail_out = jz.chunk;
++		int zr = inflate(&jz.zs, Z_FINISH);
++		if (zr != Z_STREAM_END || jz.zs.avail_out != 0) {
++			printf("JELLYZ: chunk %llu inflate %d, %u bytes short\n", ci, zr, jz.zs.avail_out);
++			*err = EIO;
++			return NULL;
++		}
++	}
++	jz.tag[slot] = ci + 1;
++	return out;
++}
++
++static struct jz_ov *
++jz_ov_find(uint64_t pg)
++{
++	struct jz_ov *o = jz.bucket[pg % JZ_BUCKETS];
++	while (o && o->pg != pg) {
++		o = o->next;
++	}
++	return o;
++}
++
++static void
++jz_strategy(buf_t bp)
++{
++	int error = 0;
++	caddr_t vaddr = NULL;
++	uint64_t off = (uint64_t)buf_blkno(bp) * su.secsize;
++	uint32_t count = buf_count(bp);
++	bool rd = buf_flags(bp) & B_READ;
++
++	buf_setresid(bp, count);
++	if (off > jz.image_bytes || count > jz.image_bytes - off) {
++		error = EINVAL;
++		goto done;
++	}
++	if (count == 0) {
++		goto done;
++	}
++	if (buf_map(bp, &vaddr)) {
++		error = EIO;
++		goto done;
++	}
++	lck_mtx_lock(&sweet_ufs_lock);
++	for (uint32_t done = 0; done < count;) {
++		uint64_t pos = off + done;
++		uint64_t pg = pos / JZ_PAGE;
++		uint32_t skip = (uint32_t)(pos % JZ_PAGE);
++		uint32_t n = MIN(count - done, JZ_PAGE - skip);
++		struct jz_ov *o = jz_ov_find(pg);
++		const uint8_t *src = NULL;
++		if (o == NULL && (rd || n != JZ_PAGE)) {
++			const uint8_t *c = jz_chunk(pos / jz.chunk, &error);
++			if (c == NULL) {
++				break;
++			}
++			src = c + (pg * JZ_PAGE) % jz.chunk;
++		}
++		if (rd) {
++			memcpy(vaddr + done, o ? o->data + skip : src + skip, n);
++		} else {
++			if (o == NULL) {
++				if (jz.ov_pages >= jz.ov_max) {
++					error = ENOSPC;
++					break;
++				}
++				o = kalloc_data(sizeof(*o), Z_WAITOK | Z_ZERO);
++				uint8_t *d = kalloc_data(JZ_PAGE, Z_WAITOK);
++				if (o == NULL || d == NULL) {
++					error = ENOMEM;
++					break;
++				}
++				if (src) {
++					memcpy(d, src, JZ_PAGE);
++				}
++				o->pg = pg;
++				o->data = d;
++				o->next = jz.bucket[pg % JZ_BUCKETS];
++				jz.bucket[pg % JZ_BUCKETS] = o;
++				if (++jz.ov_pages % 16384 == 0) {
++					printf("JELLYZ: RAM overlay %llu MiB\n", jz.ov_pages * JZ_PAGE >> 20);
++				}
++			}
++			memcpy(o->data + skip, vaddr + done, n);
++		}
++		done += n;
++		buf_setresid(bp, count - done);
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	buf_unmap(bp);
++done:
++	if (error) {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++/* Lock held. */
++static int
++jz_init(uint64_t zoff, const char *want)
++{
++	struct {
++		char magic[8];
++		uint32_t version, chunk;
++		uint64_t image_bytes, nchunks, index_off;
++	} h;
++	int error;
++
++	if (strcmp(want, "super") == 0 && zoff < JZ_MIN_SUPER_BLOCK) {
++		printf("JELLYZ: offset %llu is inside Android's super extents, refused\n", zoff);
++		return EINVAL;
++	}
++	if (zoff >= su.nblocks) {
++		return EINVAL;
++	}
++	jz.base = zoff * UFS_BLOCK;
++	if ((error = jz_read(jz.base, &h, sizeof(h)))) {
++		return error;
++	}
++	if (memcmp(h.magic, "JELLYZ01", 8) != 0 || h.version != 1 ||
++	    h.chunk < JZ_PAGE || h.chunk > BOUNCE_SIZE || (h.chunk & (h.chunk - 1)) ||
++	    h.nchunks == 0 || h.nchunks > (1ull << 24) ||
++	    h.image_bytes > h.nchunks * h.chunk || h.image_bytes % JZ_PAGE) {
++		printf("JELLYZ: no valid image header at block %llu\n", zoff);
++		return EINVAL;
++	}
++	jz.chunk = h.chunk;
++	jz.image_bytes = h.image_bytes;
++	jz.nchunks = h.nchunks;
++	size_t isz = (size_t)(h.nchunks + 1) * sizeof(uint64_t);
++	jz.index = kalloc_data(isz, Z_WAITOK);
++	jz.zbuf = kalloc_data(jz.chunk, Z_WAITOK);
++	jz.bucket = kalloc_data(JZ_BUCKETS * sizeof(*jz.bucket), Z_WAITOK | Z_ZERO);
++	if (!jz.index || !jz.zbuf || !jz.bucket) {
++		return ENOMEM;
++	}
++	for (unsigned i = 0; i < JZ_CACHE; i++) {
++		if ((jz.cache[i] = kalloc_data(jz.chunk, Z_WAITOK)) == NULL) {
++			return ENOMEM;
++		}
++		jz.tag[i] = 0;
++	}
++	if ((error = jz_read(jz.base + h.index_off, jz.index, (uint32_t)isz))) {
++		return error;
++	}
++	uint64_t end = jz.index[jz.nchunks];
++	if (jz.base + end > su.nblocks * UFS_BLOCK) {
++		printf("JELLYZ: image (%llu bytes) runs past the partition\n", end);
++		return EINVAL;
++	}
++	jz.zs.zalloc = jz_zalloc;
++	jz.zs.zfree = jz_zfree;
++	jz.zs.opaque = Z_NULL;
++	if (inflateInit(&jz.zs) != Z_OK) {
++		return ENOMEM;
++	}
++	uint32_t mb = 1536;
++	PE_parse_boot_argn("jellyzram", &mb, sizeof(mb));
++	jz.ov_max = (uint64_t)mb << 20 >> 12;
++	jz.on = true;
++	printf("JELLYZ: image %llu MiB in %llu chunks of %u KiB (%llu MiB stored) at block %llu, RAM overlay up to %u MiB\n",
++	    jz.image_bytes >> 20, jz.nchunks, jz.chunk >> 10, end >> 20, zoff, mb);
++	return 0;
++}
++#endif /* JELLY_STAR */
++
+ static void
+ sweet_ufs_strategy(buf_t bp)
+ {
+ 	int error = 0;
+ 	caddr_t vaddr = NULL;
++#if defined(JELLY_STAR)
++	if (jz.on) {
++		jz_strategy(bp);
++		return;
++	}
++#endif
+ 	uint64_t off = (uint64_t)buf_blkno(bp) * su.secsize;
+ 	uint32_t count = buf_count(bp);
+ 	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
+@@ -630,13 +922,30 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		*f = UFS_BLOCK;
+ 		return 0;
+ 	case DKIOCGETBLOCKCOUNT:
++#if defined(JELLY_STAR)
++		if (jz.on) {
++			*o = jz.image_bytes / su.secsize;
++			return 0;
++		}
++#endif
+ 		*o = su.nblocks * UFS_BLOCK / su.secsize;
+ 		return 0;
+ 	case DKIOCISWRITABLE:
++#if defined(JELLY_STAR)
++		if (jz.on) {
++			*f = 1;
++			return 0;
++		}
++#endif
+ 		*f = su.writable;
+ 		return 0;
+ 	case DKIOCSYNCHRONIZE:
+ 	case DKIOCSYNCHRONIZECACHE: {
++#if defined(JELLY_STAR)
++		if (jz.on) {
++			return 0;
++		}
++#endif
+ 		if (!su.writable) {
+ 			return 0;
+ 		}
+@@ -649,6 +958,12 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		*o = BOUNCE_SIZE / su.secsize;
+ 		return 0;
+ 	case DKIOCGETMAXBLOCKCOUNTWRITE:
++#if defined(JELLY_STAR)
++		if (jz.on) {
++			*o = BOUNCE_SIZE / su.secsize;
++			return 0;
++		}
++#endif
+ 		*o = su.writable ? BOUNCE_SIZE / su.secsize : 0;
+ 		return 0;
+ 	case DKIOCGETMAXSEGMENTCOUNTREAD:
+@@ -675,6 +990,11 @@ sweet_ufs_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
+ static int
+ sweet_ufs_psize(__unused dev_t dev)
+ {
++#if defined(JELLY_STAR)
++	if (su.ready && jz.on) {
++		return (int)MIN(jz.image_bytes / su.secsize, INT_MAX);
++	}
++#endif
+ 	return su.ready ? (int)MIN(su.nblocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
+ }
+ 
+@@ -687,6 +1007,11 @@ sweet_ufs_read(dev_t dev, struct uio *uio, __unused int ioflag)
+ static int
+ sweet_ufs_write(dev_t dev, struct uio *uio, __unused int ioflag)
+ {
++#if defined(JELLY_STAR)
++	if (jz.on) {
++		return physio(sweet_ufs_strategy, NULL, dev, B_WRITE, minphys, uio, (int)su.secsize);
++	}
++#endif
+ 	if (!su.writable) {
+ 		return EROFS;
+ 	}
+@@ -803,6 +1128,13 @@ sweet_ufs_init(void)
+ 	if (!error) {
+ 		error = ufs_find_partition(want);
+ 	}
++#if defined(JELLY_STAR)
++	uint64_t zoff = 0;
++	if (!error && PE_parse_boot_argn("jellyzoff", &zoff, sizeof(zoff))) {
++		error = jz_init(zoff, want);
++		printf("JELLYZ: init %d\n", error);
++	}
++#endif
+ 	lck_mtx_unlock(&sweet_ufs_lock);
+ 	if (error) {
+ 		return error;
