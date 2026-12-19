@@ -1,0 +1,285 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 24a475d..1fff053 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -235,6 +235,9 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 		}
+ 	}
+ 	__builtin_arm_dsb(0xf);
++#if defined(JELLY_STAR)
++	uint32_t jelly_is = ufs_rd(REG_IS);
++#endif
+ 	ufs_wr(REG_IS, ufs_rd(REG_IS));         /* acknowledge completion status */
+ 
+ 	dma_sync(DMA_UTRL, sizeof(*utrd));
+@@ -251,6 +254,10 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[6] || ucd->resp[7]) {
+ 		printf("SWEET UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
+ 		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
++#if defined(JELLY_STAR)
++		printf("JELLY UFS: is %#x hcs %#x uecpa %#x uecdl %#x uecn %#x uect %#x uecdme %#x\n",
++		    jelly_is, ufs_rd(REG_HCS), ufs_rd(0x38), ufs_rd(0x3c), ufs_rd(0x40), ufs_rd(0x44), ufs_rd(0x48));
++#endif
+ 		return EIO;
+ 	}
+ 	return 0;
+@@ -591,6 +598,220 @@ jelly_ufs_prepare(void)
+ 		(void)jelly_dme_get(0xd083);
+ 	}
+ 	ufs_wr(REG_IS, ufs_rd(REG_IS));
++	uint32_t peer = 0;
++	uint32_t r = jelly_uic(0x03, 0x1571u << 16, 0, 0, &peer);   /* DME_PEER_GET PA_PWRMODE */
++	printf("JELLY UFS: DME_PEER_GET PA_PWRMODE = %#x (result %#x)\n", peer, r);
++	uint32_t xo = 1;
++	PE_parse_boot_argn("jellyufsxo", &xo, sizeof(xo));
++	if (xo) {
++		ufs_wr(0x140, ufs_rd(0x140) | 0x80);    /* CLK_CG early: bypass abnormal ERR_CHK */
++		printf("JELLY UFS: XOUFS_CTRL -> %#x\n", ufs_rd(0x140));
++	}
++}
++
++static uint64_t
++jelly_smc(uint64_t fid, uint64_t a1, uint64_t a2)
++{
++	register uint64_t x0 __asm__("x0") = fid;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile ("smc #0"
++            : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
++            :
++            : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++              "x14", "x15", "x16", "x17", "memory");
++	return x0;
++}
++
++#define MTK_SIP_UFS_CONTROL     0xc2000276ull
++#define UFS_MTK_SIP_DEVICE_RESET 2ull
++
++static uint32_t
++jelly_dme_set(uint32_t attr, uint32_t val)
++{
++	return jelly_uic(0x02, attr << 16, 0, val, NULL);
++}
++
++/* One non-SCSI UPIU (NOP OUT, QUERY) in slot 0; returns 0 and the response. */
++static int
++jelly_upiu(const uint8_t req[32], uint8_t resp[32])
++{
++	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
++	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
++	uint64_t ucd_pa = su.dma_pa + DMA_UCD;
++	bzero(utrd, sizeof(*utrd));
++	bzero(ucd, sizeof(*ucd));
++	memcpy(ucd->cmd, req, 32);
++	ucd->cmd[3] = ++su.tag;
++	utrd->dw0 = (1u << 28) | (1u << 24);
++	utrd->dw2 = 0x0f;
++	utrd->ucdba = (uint32_t)ucd_pa;
++	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
++	utrd->resp = (512u / 4) << 16 | (512u / 4);
++	utrd->prdt = (1024u / 4) << 16;
++	dma_sync(DMA_UTRL, sizeof(*utrd));
++	dma_sync(DMA_UCD, sizeof(*ucd));
++	__builtin_arm_dsb(0xf);
++	ufs_wr(REG_UTRLDBR, 1);
++	if (!jelly_poll(REG_UTRLDBR, 1, 0, 1000000)) {
++		ufs_wr(REG_UTRLCLR, ~1u);
++		printf("JELLY UFS: UPIU 0x%02x timed out\n", req[0]);
++		return ETIMEDOUT;
++	}
++	__builtin_arm_dsb(0xf);
++	uint32_t is = ufs_rd(REG_IS);
++	ufs_wr(REG_IS, is);
++	dma_sync(DMA_UTRL, sizeof(*utrd));
++	dma_sync(DMA_UCD, sizeof(*ucd));
++	memcpy(resp, ucd->resp, 32);
++	uint32_t ocs = utrd->dw2 & 0xff;
++	if (ocs) {
++		printf("JELLY UFS: UPIU 0x%02x ocs %#x is %#x hcs %#x uecpa %#x uecdl %#x uecn %#x uect %#x uecdme %#x\n",
++		    req[0], ocs, is, ufs_rd(REG_HCS), ufs_rd(0x38), ufs_rd(0x3c), ufs_rd(0x40), ufs_rd(0x44), ufs_rd(0x48));
++		return EIO;
++	}
++	return 0;
++}
++
++static int
++jelly_nop(void)
++{
++	uint8_t req[32] = { 0x00 }, resp[32];
++	int error = jelly_upiu(req, resp);
++	if (!error && (resp[0] & 0x3f) != 0x20) {
++		printf("JELLY UFS: NOP IN expected, got %#x\n", resp[0]);
++		error = EIO;
++	}
++	printf("JELLY UFS: NOP OUT -> %d\n", error);
++	return error;
++}
++
++/* QUERY flag: op 5 read / 6 set; returns flag value or -1. */
++static int
++jelly_query_flag(uint8_t op, uint8_t idn)
++{
++	uint8_t req[32] = { 0x16, 0, 0, 0, 0, (uint8_t)(op == 5 ? 0x01 : 0x81) };
++	uint8_t resp[32];
++	req[12] = op;
++	req[13] = idn;
++	if (jelly_upiu(req, resp) || (resp[0] & 0x3f) != 0x36 || resp[6] != 0) {
++		printf("JELLY UFS: query op %u idn %u failed (resp %#x code %#x)\n", op, idn, resp[0], resp[6]);
++		return -1;
++	}
++	return resp[23] & 1;
++}
++
++static void
++jelly_ufs_stats(const char *tag)
++{
++	printf("JELLY UFS: %s: hcs %#x hce %#x is %#x pwrmode %#x\n", tag,
++	    ufs_rd(REG_HCS), ufs_rd(REG_HCE), ufs_rd(REG_IS), jelly_dme_get(0x1571));
++}
++
++/*
++ * What Linux's ufshcd + ufs-mediatek do at probe, minus the host reset
++ * controllers: device RST_n pulse through ATF, HCE cycle, link startup
++ * (PWM-G1), NOP OUT, fDeviceInit, then the HS gear/lanes LK used.
++ */
++static int
++jelly_ufs_reinit(void)
++{
++	uint32_t txg = jelly_dme_get(0x1568), rxg = jelly_dme_get(0x1583);
++	uint32_t txl = jelly_dme_get(0x1560), rxl = jelly_dme_get(0x1580);
++	uint32_t ser = jelly_dme_get(0x156a);
++	if (txg == 0xffffffffu || txg == 0 || txg > 4) {
++		txg = rxg = 3;
++	}
++	if (txl == 0xffffffffu || txl == 0 || txl > 2) {
++		txl = rxl = 1;
++	}
++	if (ser == 0xffffffffu || ser == 0 || ser > 2) {
++		ser = 2;
++	}
++
++	uint64_t r0 = jelly_smc(MTK_SIP_UFS_CONTROL, UFS_MTK_SIP_DEVICE_RESET, 0);
++	ufs_wr(REG_HCE, 0);
++	bool stopped = jelly_poll(REG_HCE, 1, 0, 10000);
++	delay(15);
++	uint64_t r1 = jelly_smc(MTK_SIP_UFS_CONTROL, UFS_MTK_SIP_DEVICE_RESET, 1);
++	delay(15000);
++	printf("JELLY UFS: device reset smc %#llx/%#llx, hce stop %d\n", r0, r1, stopped);
++
++	ufs_wr(0x140, ufs_rd(0x140) | 0x80);
++	ufs_wr(REG_HCE, 1);
++	delay(600);
++	bool on = jelly_poll(REG_HCE, 1, 1, 100000);
++	bool ucrdy = jelly_poll(REG_HCS, HCS_UCRDY, HCS_UCRDY, 100000);
++	printf("JELLY UFS: hce enable %d ucrdy %d hcs %#x\n", on, ucrdy, ufs_rd(REG_HCS));
++	if (!on) {
++		return EIO;
++	}
++	ufs_wr(REG_IE, 0);
++	(void)jelly_dme_set(0x155e, 0);         /* PA_Local_TX_LCC_Enable */
++	uint32_t spc = jelly_dme_get(0xd0a6);   /* VS_SAVEPOWERCONTROL: no deep stall */
++	if (spc != 0xffffffffu) {
++		(void)jelly_dme_set(0xd0a6, spc & ~(1u << 6));
++	}
++	uint32_t r = 0x100;
++	for (int i = 0; i < 4; i++) {
++		r = jelly_uic(0x16, 0, 0, 0, NULL);     /* DME_LINKSTARTUP */
++		bool dp = jelly_poll(REG_HCS, HCS_DP, HCS_DP, 100000);
++		printf("JELLY UFS: link startup %d: result %#x dp %d hcs %#x is %#x\n",
++		    i, r, dp, ufs_rd(REG_HCS), ufs_rd(REG_IS));
++		if (r == 0 && dp) {
++			break;
++		}
++		r = 0x100;
++	}
++	if (r) {
++		return EIO;
++	}
++	ufs_wr(REG_IS, ufs_rd(REG_IS));
++	/* Request list, as ufs_take_over_host does. */
++	ufs_wr(REG_UTRLRSR, 0);
++	uint64_t list = su.dma_pa + DMA_UTRL;
++	ufs_wr(REG_UTRLBA, (uint32_t)list);
++	ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
++	ufs_wr(REG_UTRLRSR, 1);
++	int error = EIO;
++	for (int i = 0; i < 10 && error; i++) {
++		error = jelly_nop();
++	}
++	if (error) {
++		return error;
++	}
++	int f = jelly_query_flag(6, 1);         /* set fDeviceInit */
++	for (int i = 0; i < 1000 && f != 0; i++) {
++		delay(1000);
++		f = jelly_query_flag(5, 1);
++	}
++	printf("JELLY UFS: fDeviceInit %d\n", f);
++	jelly_ufs_stats("PWM link");
++
++	/* Power mode change to HS, as ufshcd_change_power_mode. */
++	(void)jelly_dme_set(0x1583, rxg);
++	(void)jelly_dme_set(0x1580, rxl);
++	(void)jelly_dme_set(0x1584, 1);
++	(void)jelly_dme_set(0x1568, txg);
++	(void)jelly_dme_set(0x1560, txl);
++	(void)jelly_dme_set(0x1569, 1);
++	(void)jelly_dme_set(0x156a, ser);
++	static const uint32_t ud[6] = { 8191, 65535, 32767, 8191, 65535, 32767 };
++	for (uint32_t i = 0; i < 6; i++) {
++		(void)jelly_dme_set(0x15b0 + i, ud[i]);
++	}
++	(void)jelly_dme_set(0xd041, 8191);
++	(void)jelly_dme_set(0xd042, 65535);
++	(void)jelly_dme_set(0xd043, 32767);
++	ufs_wr(REG_IS, 1u << 4);
++	r = jelly_dme_set(0x1571, 0x11);
++	bool upms = jelly_poll(REG_IS, 1u << 4, 1u << 4, 500000);
++	printf("JELLY UFS: HS-G%u x%u series %u: result %#x upms %d upmcrs %u\n",
++	    txg, txl, ser, r, upms, (ufs_rd(REG_HCS) >> 8) & 7);
++	ufs_wr(REG_IS, ufs_rd(REG_IS));
++	jelly_ufs_stats("after PMC");
++	return 0;
+ }
+ #endif
+ 
+@@ -1231,10 +1452,38 @@ sweet_ufs_init(void)
+ 		/* The first command after the bootloader may report a unit attention. */
+ 		for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
+ 		}
++#if defined(JELLY_STAR)
++		uint32_t reinit = 1;
++		PE_parse_boot_argn("jellyufsreinit", &reinit, sizeof(reinit));
++		if (error && reinit) {
++			error = jelly_ufs_reinit();
++			printf("JELLY UFS: reinit %d\n", error);
++			for (int i = 0; !error && i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
++			}
++		}
++#endif
++	}
++#if defined(JELLY_STAR)
++	/* MediaTek: the GPT with the named partitions is on one of the LUNs. */
++	if (!error) {
++		int e = ENOENT;
++		for (uint8_t l = 0; l < 4 && e; l++) {
++			static const uint8_t tur2[6] = { 0x00 };
++			su.lun = l;
++			for (int i = 0; i < 3 && (e = ufs_scsi(tur2, sizeof(tur2), 0, false)); i++) {
++			}
++			if (!e) {
++				e = ufs_find_partition(want);
++			}
++			printf("JELLY UFS: LUN %u -> %d\n", l, e);
++		}
++		error = e;
+ 	}
++#else
+ 	if (!error) {
+ 		error = ufs_find_partition(want);
+ 	}
++#endif
+ #if defined(JELLY_STAR)
+ 	uint64_t zoff = 0;
+ 	if (!error && PE_parse_boot_argn("jellyzoff", &zoff, sizeof(zoff))) {
