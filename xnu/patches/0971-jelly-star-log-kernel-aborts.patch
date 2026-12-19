@@ -1,0 +1,40 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index a2a8c1b..8a6f996 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1665,6 +1665,16 @@ handle_kernel_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_ad
+ 			result = arm_fast_fault(map->pmap,
+ 			    fault_addr,
+ 			    fault_type, (fault_code == FSC_ACCESS_FLAG_FAULT_L3), FALSE);
++#if defined(JELLY_STAR)
++			{
++				static uint32_t jelly_ff;
++				uint32_t nf = ++jelly_ff;
++				if (nf <= 12 || (nf & 0xffff) == 0) {
++					printf("JELLY FASTFAULT #%u esr %#x far %#lx fsc %#x type %#x result %d\n",
++					    nf, esr, (unsigned long)fault_addr, fault_code, fault_type, result);
++				}
++			}
++#endif
+ 			if (result == KERN_SUCCESS) {
+ 				return;
+ 			}
+@@ -1679,6 +1689,18 @@ handle_kernel_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_ad
+ 			    /* caller_pmap */ NULL, /* caller_pmap_addr */ 0);
+ 		}
+ 
++#if defined(JELLY_STAR)
++		{
++			/* Jelly bring-up: PID 1 loops on a copyin fault; show what it is. */
++			static uint32_t jelly_kab;
++			uint32_t nk = ++jelly_kab;
++			if (nk <= 12 || (nk & 0xffff) == 0) {
++				printf("JELLY KABORT #%u esr %#x far %#lx pc %#llx fsc %#x type %#x recover %d map %s result %d\n",
++				    nk, esr, (unsigned long)fault_addr, (unsigned long long)get_saved_state_pc(state),
++				    fault_code, fault_type, recover, map == kernel_map ? "kernel" : "user", result);
++			}
++		}
++#endif
+ 		if (result == KERN_SUCCESS) {
+ 			return;
+ 		}
