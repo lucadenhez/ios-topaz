@@ -1,0 +1,79 @@
+diff --git a/osfmk/arm64/jelly_plog.h b/osfmk/arm64/jelly_plog.h
+index 2bb8ac7..f49fd8b 100644
+--- a/osfmk/arm64/jelly_plog.h
++++ b/osfmk/arm64/jelly_plog.h
+@@ -21,6 +21,7 @@
+ #if defined(SWEET) && defined(JELLY_STAR)
+ /* LK buffer the display scans: from boot_args Video.v_baseAddr (the shim reads the OVL). */
+ extern uint64_t jelly_fb_pa;
++extern int jelly_in_cnputs;     /* osfmk/console/serial_console.c */
+ void jelly_set_fb(uint64_t pa);
+ void jelly_plog_putc(char c);
+ void jelly_plog_string(const char *s);
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index d97cba8..337e96b 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -27,6 +27,7 @@
+  */
+ 
+ #ifdef __x86_64__
++#include <arm64/jelly_plog.h>
+ #include <i386/mp.h>
+ #include <i386/cpu_data.h>
+ #include <i386/bit_routines.h>
+@@ -307,6 +308,9 @@ sweet_log_wanted(const char *line, int len)
+ }
+ #endif
+ 
++#if defined(JELLY_STAR)
++#define _cnputs _cnputs_inner
++#endif
+ static inline void
+ _cnputs(char *c, int size, bool poll)
+ {
+@@ -353,6 +357,27 @@ _cnputs(char *c, int size, bool poll)
+ 	}
+ }
+ 
++#if defined(JELLY_STAR)
++#undef _cnputs
++/*
++ * Jelly Star: every console line (printf, IOLog) also goes to the ramoops
++ * log, whichever console (serial/fbcon or video) is drawing it, and even
++ * when drawing is muted. fbcon skips its own copy while this runs.
++ */
++int jelly_in_cnputs;
++
++static inline void
++_cnputs(char *c, int size, bool poll)
++{
++	for (int i = 0; i < size; i++) {
++		jelly_plog_putc(c[i]);
++	}
++	jelly_in_cnputs++;
++	_cnputs_inner(c, size, poll);
++	jelly_in_cnputs--;
++}
++#endif
++
+ /**
+  * Attempt to reserve space for a number of characters in the console ring
+  * buffer. Space in the ring buffer must be reserved before new characters can
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 019255e..b02e2e2 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -762,7 +762,11 @@ fbcon_transmit_ready(void)
+ static void
+ fbcon_transmit_data(uint8_t c)
+ {
+-	jelly_plog_putc((char)c);
++#if defined(JELLY_STAR)
++	if (!jelly_in_cnputs) {
++		jelly_plog_putc((char)c);
++	}
++#endif
+ 	if (c == '\r') {
+ 		fbcon_col = 0;
+ 		return;
