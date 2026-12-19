@@ -11,18 +11,20 @@ index 2bb8ac7..f49fd8b 100644
  void jelly_plog_putc(char c);
  void jelly_plog_string(const char *s);
 diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
-index d97cba8..337e96b 100644
+index d97cba8..9f2405e 100644
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -27,6 +27,7 @@
-  */
+@@ -37,6 +37,9 @@
  
- #ifdef __x86_64__
+ #include <machine/machine_cpu.h>
+ #include <libkern/OSAtomic.h>
++#if defined(__arm64__)
 +#include <arm64/jelly_plog.h>
- #include <i386/mp.h>
- #include <i386/cpu_data.h>
- #include <i386/bit_routines.h>
-@@ -307,6 +308,9 @@ sweet_log_wanted(const char *line, int len)
++#endif
+ #include <vm/vm_kern.h>
+ #include <vm/vm_map.h>
+ #include <console/video_console.h>
+@@ -307,6 +310,9 @@ sweet_log_wanted(const char *line, int len)
  }
  #endif
  
@@ -32,7 +34,7 @@ index d97cba8..337e96b 100644
  static inline void
  _cnputs(char *c, int size, bool poll)
  {
-@@ -353,6 +357,27 @@ _cnputs(char *c, int size, bool poll)
+@@ -353,6 +359,27 @@ _cnputs(char *c, int size, bool poll)
  	}
  }
  
