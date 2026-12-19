@@ -1,0 +1,51 @@
+diff --git a/osfmk/arm64/jelly_diag.c b/osfmk/arm64/jelly_diag.c
+index 673ea08..2243be4 100644
+--- a/osfmk/arm64/jelly_diag.c
++++ b/osfmk/arm64/jelly_diag.c
+@@ -22,6 +22,38 @@ extern vm_offset_t kernel_stack_size;
+ 
+ void jelly_dump_threads(void);
+ 
++#include <arm64/jelly_plog.h>
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++/*
++ * A 60x108 grayscale thumbnail (every 8th pixel, 4 bits) of the scanned-out
++ * LK framebuffer, one hex row per line, so the screen can be seen offline.
++ */
++static void
++jelly_dump_fb(void)
++{
++	const uint32_t w = 480, h = 864, step = 8;
++	static vm_offset_t va;
++	if (va == 0) {
++		va = ml_io_map((vm_offset_t)jelly_fb_pa, w * h * 4);
++	}
++	if (va == 0) {
++		return;
++	}
++	char row[61];
++	printf("JELLY FB: thumbnail %ux%u of %#llx\n", w / step, h / step, jelly_fb_pa);
++	for (uint32_t y = 0; y < h; y += step) {
++		const volatile uint32_t *line = (const volatile uint32_t *)(va + (vm_offset_t)y * w * 4);
++		for (uint32_t x = 0; x < w; x += step) {
++			uint32_t px = line[x];
++			uint32_t lum = ((px & 0xff) + 2 * ((px >> 8) & 0xff) + ((px >> 16) & 0xff)) >> 2;
++			row[x / step] = "0123456789abcdef"[lum >> 4];
++		}
++		row[w / step] = 0;
++		printf("FBT %03u %s\n", y / step, row);
++	}
++}
++
+ static bool
+ jelly_on_stack(thread_t th, uint64_t a)
+ {
+@@ -35,6 +67,7 @@ jelly_dump_threads(void)
+ 	thread_t th;
+ 	unsigned n = 0;
+ 
++	jelly_dump_fb();
+ 	printf("JELLY THREADS: slide %#lx, current %p\n", (unsigned long)vm_kernel_slide,
+ 	    current_thread());
+ 	lck_mtx_lock(&tasks_threads_lock);
