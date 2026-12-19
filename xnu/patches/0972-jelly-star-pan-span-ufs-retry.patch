@@ -1,0 +1,59 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 1fff053..30ba9b6 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1458,7 +1458,11 @@ sweet_ufs_init(void)
+ 		if (error && reinit) {
+ 			error = jelly_ufs_reinit();
+ 			printf("JELLY UFS: reinit %d\n", error);
+-			for (int i = 0; !error && i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
++			/* The first commands after a reset report a unit attention. */
++			for (int i = 0; !error && i < 6; i++) {
++				if ((error = ufs_scsi(tur, sizeof(tur), 0, false)) == 0) {
++					break;
++				}
+ 			}
+ 		}
+ #endif
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index e01c124..d9fdd46 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -651,8 +651,21 @@
+ #define SCTLR_JOP_KEYS_DEFAULT  0
+ #endif
+ 
++/*
++ * Jelly Star: Cortex-A55/A76 implement PAN (ARMv8.1+), unlike the A53/A73
++ * topaz targets. With SPAN = 0 every exception entry to EL1 sets PSTATE.PAN,
++ * and this config's copyio never clears it: copyin from user pages then
++ * takes permission faults the pmap cannot explain (endless fault loop in
++ * PID 1). SPAN = 1 leaves PAN alone (bit 23 is RES1 on ARMv8.0 cores).
++ */
++#if defined(JELLY_STAR)
++#define SCTLR_JELLY_SPAN        SCTLR_PAN_UNCHANGED
++#else
++#define SCTLR_JELLY_SPAN        0
++#endif
++
+ #define SCTLR_EL1_DEFAULT \
+-	(SCTLR_RESERVED | SCTLR_UCI_ENABLED | SCTLR_nTWE_WFE_ENABLED | SCTLR_DZE_ENABLED | \
++	(SCTLR_RESERVED | SCTLR_JELLY_SPAN | SCTLR_UCI_ENABLED | SCTLR_nTWE_WFE_ENABLED | SCTLR_DZE_ENABLED | \
+ 	 SCTLR_I_ENABLED | SCTLR_SED_DISABLED | SCTLR_CP15BEN_ENABLED |                    \
+ 	 SCTLR_SA0_ENABLED | SCTLR_SA_ENABLED | SCTLR_C_ENABLED | SCTLR_M_ENABLED |        \
+ 	 SCTLR_CSEH_DEFAULT | SCTLR_DSSBS_DEFAULT |                                        \
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 0737406..1018339 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -882,6 +882,10 @@ common_start:
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
++#if defined(JELLY_STAR)
++	.long	0xd500409f		// msr PAN, #0 (A55/A76 implement PAN; LK may leave it set)
++	isb		sy
++#endif
+ 
+ #if !VMAPPLE && !defined(SWEET)
+ 	MOV64   x1, SCTLR_EL1_DEFAULT
