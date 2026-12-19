@@ -34,10 +34,10 @@ index 22085f6..7592fef 100644
  		IOSleep(60000);
 diff --git a/osfmk/arm64/jelly_diag.c b/osfmk/arm64/jelly_diag.c
 new file mode 100644
-index 0000000..a6da9c6
+index 0000000..9127d09
 --- /dev/null
 +++ b/osfmk/arm64/jelly_diag.c
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,72 @@
 +/*
 + * Jelly Star bring-up diagnostics: one line per kernel thread with its
 + * state, wait event, continuation and saved call chain (fp/lr walk), so a
@@ -55,7 +55,6 @@ index 0000000..a6da9c6
 +#include <kern/misc_protos.h>
 +#include <kern/locks.h>
 +#include <kern/queue.h>
-+#include <kern/thread_kernel_state.h>
 +
 +extern queue_head_t threads;
 +extern lck_mtx_t tasks_threads_lock;
