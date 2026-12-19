@@ -1,0 +1,124 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 17afcb4..b0573ea 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -98,6 +98,83 @@ class OSDictionary;
+ static void sweet_bl_log(const char *who, OSDictionary *d);
+ extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++#if defined(JELLY_STAR)
++#include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
++/*
++ * Jelly Star: byte order of the panel layer vs iOS's BGRA surfaces.
++ * Boot-arg jellypix=ABCD: output byte k (little-endian, 0 = lowest) comes
++ * from source byte <char k> ('0'-'3'), or is 0 ('z') / 0xff ('f').
++ * Default "0123" (copy as is).
++ */
++static uint8_t jelly_pix_src[4] = { 0, 1, 2, 3 };
++static uint32_t jelly_pix_set;          /* bytes forced to 0xff */
++static bool jelly_pix_identity = true;
++static uint32_t jelly_cal;
++
++static void
++jelly_pix_init(void)
++{
++	char spec[8] = {};
++	(void)PE_parse_boot_argn("jellycal", &jelly_cal, sizeof(jelly_cal));
++	if (!PE_parse_boot_argn("jellypix", spec, sizeof(spec)) || spec[3] == '\0' || spec[4] != '\0') {
++		return;
++	}
++	jelly_pix_identity = false;
++	jelly_pix_set = 0;
++	for (int k = 0; k < 4; k++) {
++		char c = spec[k];
++		if (c >= '0' && c <= '3') {
++			jelly_pix_src[k] = (uint8_t)(c - '0');
++		} else {
++			jelly_pix_src[k] = 0xff;        /* constant */
++			if (c == 'f') {
++				jelly_pix_set |= 0xffu << (8 * k);
++			}
++		}
++	}
++	IOLog("JELLY FB: pixel map %s\n", spec);
++}
++
++static inline uint32_t
++jelly_pix(uint32_t v)
++{
++	if (jelly_pix_identity) {
++		return v;
++	}
++	uint32_t o = jelly_pix_set;
++	for (int k = 0; k < 4; k++) {
++		uint8_t sb = jelly_pix_src[k];
++		if (sb < 4) {
++			o |= ((v >> (8 * sb)) & 0xffu) << (8 * k);
++		}
++	}
++	return o;
++}
++
++/* Display controller state LK left (MT6789 OVL0 / OVL0_2L), for the log. */
++static void
++jelly_ovl_dump(void)
++{
++	static const uint64_t ovl[] = { 0x14005000ULL, 0x14006000ULL };
++	for (unsigned int o = 0; o < 2; o++) {
++		volatile uint32_t *r = (volatile uint32_t *)ml_io_map(ovl[o], 0x1000);
++		if (r == NULL) {
++			continue;
++		}
++		for (uint32_t off = 0x00; off < 0x100; off += 0x20) {
++			IOLog("JELLY OVL %#llx+%#05x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++			    ovl[o], off, r[off / 4], r[off / 4 + 1], r[off / 4 + 2], r[off / 4 + 3],
++			    r[off / 4 + 4], r[off / 4 + 5], r[off / 4 + 6], r[off / 4 + 7]);
++		}
++		for (uint32_t off = 0xf40; off < 0xfc0; off += 0x20) {
++			IOLog("JELLY OVL %#llx+%#05x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++			    ovl[o], off, r[off / 4], r[off / 4 + 1], r[off / 4 + 2], r[off / 4 + 3],
++			    r[off / 4 + 4], r[off / 4 + 5], r[off / 4 + 6], r[off / 4 + 7]);
++		}
++	}
++}
++#endif
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -368,6 +445,8 @@ AppleCLCD::start(IOService *provider)
+ 	fDsiBuf = NULL;
+ 	fDsiBufPhys = 0;
+ 	IOLog("JELLY FB: dumb framebuffer (no MDP/DSI/GPU)\n");
++	jelly_pix_init();
++	jelly_ovl_dump();
+ #else
+ 	fVig0 = (volatile uint32_t *)ml_io_map(0x05e05000, 0x1000);
+ 	fCtl0 = (volatile uint32_t *)ml_io_map(0x05e02000, 0x1000);
+@@ -1385,8 +1464,15 @@ AppleCLCD::present(const uint8_t *rec)
+ 			uint32_t *row = (uint32_t *)(dst + (uint64_t)y * fRowBytes);
+ 			for (uint32_t x = 0; x < ox; x++) {
+ 				/* opaque black: OVL blends this layer over LK's buffer */
+-				row[x] = 0xff000000u;
+-				row[fWidth - 1 - x] = 0xff000000u;
++				uint32_t c = 0xff000000u;
++				if (jelly_cal && x < ox / 2) {
++					/* bands (BGRA words): red green blue white black grey */
++					static const uint32_t cal[6] = { 0xffff0000u, 0xff00ff00u, 0xff0000ffu,
++						                         0xffffffffu, 0xff000000u, 0xff808080u };
++					c = cal[(uint64_t)y * 6 / fHeight];
++				}
++				row[x] = jelly_pix(c);
++				row[fWidth - 1 - x] = jelly_pix(0xff000000u);
+ 			}
+ 		}
+ 	}
+@@ -1486,7 +1572,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 						if (sxx >= (int64_t)s->width || rowoff + (uint64_t)sxx * 4 + 4 > len) {
+ 							break;
+ 						}
+-						drow[X] = srow[sxx] | 0xff000000u;
++						drow[X] = jelly_pix(srow[sxx] | 0xff000000u);
+ 					}
+ 				}
+ 			}
