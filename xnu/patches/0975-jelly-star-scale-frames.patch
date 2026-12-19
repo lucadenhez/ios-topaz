@@ -1,0 +1,76 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index ea27aa7..6e5c8ff 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1373,6 +1373,19 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 	}
+ 
++#if defined(JELLY_STAR)
++	{
++		uint32_t pw = (uint32_t)((uint64_t)fLogicalW * fHeight / fLogicalH);
++		uint32_t ox = pw < fWidth ? (fWidth - pw) / 2 : 0;
++		for (uint32_t y = 0; ox != 0 && y < fHeight; y++) {
++			uint32_t *row = (uint32_t *)(dst + (uint64_t)y * fRowBytes);
++			for (uint32_t x = 0; x < ox; x++) {
++				row[x] = 0;
++				row[fWidth - 1 - x] = 0;
++			}
++		}
++	}
++#endif
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -1409,6 +1422,51 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (dx < 0 || dy < 0) {
+ 			dx = dy = 0;
+ 		}
++#if defined(JELLY_STAR)
++		/*
++		 * Jelly Star: the 480x854 panel is far smaller than the iPhone X
++		 * logical display (1125x2436): scale every layer to fit the panel
++		 * height (nearest neighbour), centred, instead of cropping the middle.
++		 */
++		{
++			int64_t aw = (int64_t)get32(a, 8), ah = (int64_t)get32(a, 12);
++			if (aw <= 0 || ah <= 0) {
++				aw = w;
++				ah = h;
++			}
++			int64_t LH = fLogicalH, PH = fHeight, PW = fWidth;
++			int64_t pw = (int64_t)fLogicalW * PH / LH, ox = (PW - pw) / 2;
++			int64_t X0 = ox + (int64_t)dx * PH / LH, X1 = ox + (int64_t)(dx + w) * PH / LH;
++			int64_t Y0 = (int64_t)dy * PH / LH, Y1 = (int64_t)(dy + h) * PH / LH;
++			int64_t RX0 = X0, RY0 = Y0, RW = X1 - X0, RH = Y1 - Y0;
++			X0 = X0 < 0 ? 0 : X0;
++			Y0 = Y0 < 0 ? 0 : Y0;
++			X1 = X1 > PW ? PW : X1;
++			Y1 = Y1 > PH ? PH : Y1;
++			uint64_t len = s->memory != NULL ? s->memory->getLength() : 0;
++			if (src != 0 && bpe == 4 && s->elementWidth == 1 && s->elementHeight == 1 &&
++			    RW > 0 && RH > 0 && X1 > X0 && Y1 > Y0 && sx >= 0 && sy >= 0) {
++				for (int64_t Y = Y0; Y < Y1; Y++) {
++					int64_t syy = sy + (Y - RY0) * ah / RH;
++					if (syy >= (int64_t)s->height) {
++						break;
++					}
++					uint64_t rowoff = (uint64_t)s->offset + (uint64_t)syy * s->bytesPerRow;
++					uint32_t *drow = (uint32_t *)(dst + (uint64_t)Y * fRowBytes);
++					const uint32_t *srow = (const uint32_t *)(src + rowoff);
++					for (int64_t X = X0; X < X1; X++) {
++						int64_t sxx = sx + (X - RX0) * aw / RW;
++						if (sxx >= (int64_t)s->width || rowoff + (uint64_t)sxx * 4 + 4 > len) {
++							break;
++						}
++						drow[X] = srow[sxx];
++					}
++				}
++			}
++			s->release();
++			continue;
++		}
++#endif
+ 		/* Logical (presented) display coordinates -> panel coordinates. */
+ 		dx -= fOffX;
+ 		dy -= fOffY;
