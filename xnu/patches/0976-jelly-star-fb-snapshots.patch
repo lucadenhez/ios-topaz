@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index 6e5c8ff..9fed3e1 100644
+index 6e5c8ff..c0db58d 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -35,6 +35,10 @@
@@ -13,7 +13,36 @@ index 6e5c8ff..9fed3e1 100644
  
  extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
  extern "C" void sweet_console_retarget(vm_offset_t va);   /* osfmk/console/video_console.c */
-@@ -1510,6 +1514,17 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -1444,6 +1448,28 @@ AppleCLCD::present(const uint8_t *rec)
+ 			X1 = X1 > PW ? PW : X1;
+ 			Y1 = Y1 > PH ? PH : Y1;
+ 			uint64_t len = s->memory != NULL ? s->memory->getLength() : 0;
++			{
++				static uint32_t jelly_src_logged;
++				if (src != 0 && jelly_src_logged < 12 && s->height > 0 && s->width > 0) {
++					jelly_src_logged++;
++					uint64_t sum = 0, nz = 0, n = 0;
++					uint64_t slen = s->memory != NULL ? s->memory->getLength() : 0;
++					for (uint32_t yy = 0; yy < s->height; yy += 64) {
++						for (uint32_t xx = 0; xx < s->width; xx += 64) {
++							uint64_t o = (uint64_t)s->offset + (uint64_t)yy * s->bytesPerRow + (uint64_t)xx * 4;
++							if (o + 4 > slen) {
++								continue;
++							}
++							uint32_t px = *(const uint32_t *)(src + o);
++							sum += ((px & 0xff) + ((px >> 8) & 0xff) + ((px >> 16) & 0xff)) / 3;
++							nz += px != 0;
++							n++;
++						}
++					}
++					IOLog("JELLY FB: layer %u surface %u mean %llu nonzero %llu/%llu dst %lld,%lld %lldx%lld\n",
++					    layer, id, n ? sum / n : 0, nz, n, X0, Y0, X1 - X0, Y1 - Y0);
++				}
++			}
+ 			if (src != 0 && bpe == 4 && s->elementWidth == 1 && s->elementHeight == 1 &&
+ 			    RW > 0 && RH > 0 && X1 > X0 && Y1 > Y0 && sx >= 0 && sy >= 0) {
+ 				for (int64_t Y = Y0; Y < Y1; Y++) {
+@@ -1510,6 +1536,17 @@ AppleCLCD::present(const uint8_t *rec)
  	if (fFlip[0] != NULL) {
  		flipBack();
  	}
@@ -21,7 +50,7 @@ index 6e5c8ff..9fed3e1 100644
 +	{
 +		static uint32_t jelly_presents;
 +		uint32_t n = ++jelly_presents;
-+		if (n == 30 || n == 150 || n == 600 || n == 2400) {
++		if (n == 2 || n == 6 || n == 12 || n == 20 || n == 40 || n == 400) {
 +			char why[32];
 +			snprintf(why, sizeof(why), "present %u", n);
 +			jelly_fb_thumbnail(why);
