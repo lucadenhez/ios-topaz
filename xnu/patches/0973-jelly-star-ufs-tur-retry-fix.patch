@@ -1,0 +1,32 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 30ba9b6..79bd0a5 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1110,7 +1110,11 @@ jz_init(uint64_t zoff, const char *want)
+ 	    h.chunk < JZ_PAGE || h.chunk > BOUNCE_SIZE || (h.chunk & (h.chunk - 1)) ||
+ 	    h.nchunks == 0 || h.nchunks > (1ull << 24) ||
+ 	    h.image_bytes > h.nchunks * h.chunk || h.image_bytes % JZ_PAGE) {
+-		printf("JELLYZ: no valid image header at block %llu\n", zoff);
++		const uint8_t *hb = (const uint8_t *)&h;
++		printf("JELLYZ: no valid image header at block %llu (LUN %u part block 0x%llx): "
++		    "%02x%02x%02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x%02x%02x\n",
++		    zoff, su.lun, su.first_block, hb[0], hb[1], hb[2], hb[3], hb[4], hb[5], hb[6], hb[7],
++		    hb[8], hb[9], hb[10], hb[11], hb[12], hb[13], hb[14], hb[15]);
+ 		return EINVAL;
+ 	}
+ 	jz.chunk = h.chunk;
+@@ -1459,9 +1463,11 @@ sweet_ufs_init(void)
+ 			error = jelly_ufs_reinit();
+ 			printf("JELLY UFS: reinit %d\n", error);
+ 			/* The first commands after a reset report a unit attention. */
+-			for (int i = 0; !error && i < 6; i++) {
+-				if ((error = ufs_scsi(tur, sizeof(tur), 0, false)) == 0) {
+-					break;
++			if (!error) {
++				for (int i = 0; i < 6; i++) {
++					if ((error = ufs_scsi(tur, sizeof(tur), 0, false)) == 0) {
++						break;
++					}
+ 				}
+ 			}
+ 		}
