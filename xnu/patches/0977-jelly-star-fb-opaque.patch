@@ -1,0 +1,25 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index c0db58d..17afcb4 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1384,8 +1384,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 		for (uint32_t y = 0; ox != 0 && y < fHeight; y++) {
+ 			uint32_t *row = (uint32_t *)(dst + (uint64_t)y * fRowBytes);
+ 			for (uint32_t x = 0; x < ox; x++) {
+-				row[x] = 0;
+-				row[fWidth - 1 - x] = 0;
++				/* opaque black: OVL blends this layer over LK's buffer */
++				row[x] = 0xff000000u;
++				row[fWidth - 1 - x] = 0xff000000u;
+ 			}
+ 		}
+ 	}
+@@ -1485,7 +1486,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 						if (sxx >= (int64_t)s->width || rowoff + (uint64_t)sxx * 4 + 4 > len) {
+ 							break;
+ 						}
+-						drow[X] = srow[sxx];
++						drow[X] = srow[sxx] | 0xff000000u;
+ 					}
+ 				}
+ 			}
