@@ -1,0 +1,313 @@
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 943a1a5..a087449 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -63,7 +63,7 @@ MACHINE_FLAGS_ARM64_VMAPPLE = -DARM64_BOARD_CONFIG_VMAPPLE              -march=a
+ MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837
+ # topaz: Cortex-A53/A73 are ARMv8.0 (no LSE atomics, RCpc, PAN or FP16). An explicit
+ # -mcpu: -arch arm64 otherwise keeps clang's apple-m1 default and its LSE/RCpc features
+-MACHINE_FLAGS_ARM64_SWEET = -DARM64_BOARD_CONFIG_SWEET                -mcpu=cortex-a53 $(if $(filter 1,$(TOPAZ_4K)),-DTOPAZ_4K=1)
++MACHINE_FLAGS_ARM64_SWEET = -DARM64_BOARD_CONFIG_SWEET                -mcpu=cortex-a53 $(if $(filter 1,$(TOPAZ_4K)),-DTOPAZ_4K=1) $(if $(filter 0,$(JELLY_STAR)),,-DJELLY_STAR=1)
+ 
+ 
+ #
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index b926886..bdc188b 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -41,6 +41,7 @@
+ #include <machine/atomic.h>
+ #include <arm64/proc_reg.h>
+ #include <arm64/lowglobals.h>
++#include <arm64/jelly_plog.h>
+ #include <arm64/sweet_early.h>
+ #include <arm/cpu_data_internal.h>
+ #include <arm/misc_protos.h>
+@@ -1881,10 +1882,23 @@ sweet_early_map_final(void)
+ 	tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
+ 	tt_entry_t *slot = &l2[(va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
+ 	assert(*slot == ARM_TTE_EMPTY);
++#if defined(JELLY_STAR)
++	*slot = JELLY_FB_BLOCK_PA | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++#else
+ 	*slot = 0x9c000000ULL | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++#endif
++	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
++	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
++	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++#if defined(JELLY_STAR)
++	/* Next 32 MiB slot: the ramoops block for the persistent log. */
++	assert(va + 2 * ARM_TT_L2_SIZE <= gVirtBase);
++	assert(slot[1] == ARM_TTE_EMPTY);
++	slot[1] = JELLY_PLOG_BLOCK_PA | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
+ 	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
+ 	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
+ 	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++#endif
+ 	__asm__ volatile("dsb ishst" ::: "memory");
+ }
+ #endif
+@@ -2235,7 +2249,12 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	}
+ #elif defined(SWEET)
+ 	/* The final TTBR1 is live; leave the outgoing VA=PA framebuffer alias. */
++#if defined(JELLY_STAR)
++	jelly_plog_relocate(SWEET_EARLY_FB_VA + ARM_TT_L2_SIZE);
++	sweet_early_relocate(SWEET_EARLY_FB_VA + (JELLY_FB_PA - JELLY_FB_BLOCK_PA));
++#else
+ 	sweet_early_relocate(SWEET_EARLY_FB_VA);
++#endif
+ #endif
+ 	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
+ 
+diff --git a/osfmk/arm64/jelly_plog.c b/osfmk/arm64/jelly_plog.c
+new file mode 100644
+index 0000000..d40d620
+--- /dev/null
++++ b/osfmk/arm64/jelly_plog.c
+@@ -0,0 +1,83 @@
++/*
++ * Jelly Star (MT6789) persistent kernel log.
++ *
++ * Every console character is also appended to the Linux ramoops console
++ * zone (PA 0x4811f000, 256 KiB): DRAM survives the watchdog/PSCI reset back
++ * to Android, which then shows the text as /sys/fs/pstore/console-ramoops-0.
++ * Same record format the Jelly shim writes (persistent_ram_buffer: sig,
++ * start, size, data), so the shim's lines come first and the kernel's follow.
++ *
++ * start.s maps the 32 MiB block holding the zone V=P (Normal-NC) for the
++ * bootstrap page tables; arm_vm_init re-maps it at a reserved kernel VA and
++ * calls jelly_plog_relocate() before TTBR0 goes away. No locks, allocation
++ * or per-CPU state, so panic() can use it at any time.
++ */
++#include <arm64/jelly_plog.h>
++
++#if defined(SWEET) && defined(JELLY_STAR)
++#include <stdint.h>
++
++#define PRZ_SIG         0x43474244u     /* "DBGC" */
++#define PRZ_CAP         (JELLY_PLOG_ZONE_SIZE - 12u)
++
++static volatile uint8_t *plog_zone = (volatile uint8_t *)(uintptr_t)JELLY_PLOG_ZONE_PA;
++static uint32_t plog_pos;
++static unsigned int plog_ready;
++
++static inline volatile uint32_t *
++plog_hdr(unsigned int word)
++{
++	return (volatile uint32_t *)(plog_zone + 4u * word);
++}
++
++static void
++plog_start(void)
++{
++	/* Continue the shim's log if it left one, else start a fresh record. */
++	if (*plog_hdr(0) == PRZ_SIG && *plog_hdr(2) <= PRZ_CAP) {
++		plog_pos = *plog_hdr(2);
++	} else {
++		plog_pos = 0;
++		*plog_hdr(1) = 0;
++		*plog_hdr(2) = 0;
++		*plog_hdr(0) = PRZ_SIG;
++	}
++	plog_ready = 1;
++}
++
++void
++jelly_plog_putc(char c)
++{
++	if (!plog_ready) {
++		plog_start();
++	}
++	if (plog_pos >= PRZ_CAP) {
++		return;
++	}
++	plog_zone[12u + plog_pos] = (uint8_t)c;
++	plog_pos++;
++	*plog_hdr(1) = plog_pos;        /* start = write position */
++	*plog_hdr(2) = plog_pos;        /* size = valid bytes */
++	if (c == '\n') {
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++}
++
++void
++jelly_plog_string(const char *s)
++{
++	while (*s) {
++		jelly_plog_putc(*s++);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++void
++jelly_plog_relocate(uint64_t block_va)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	plog_zone = (volatile uint8_t *)(uintptr_t)(block_va +
++	    (JELLY_PLOG_ZONE_PA - JELLY_PLOG_BLOCK_PA));
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++#endif /* SWEET && JELLY_STAR */
+diff --git a/osfmk/arm64/jelly_plog.h b/osfmk/arm64/jelly_plog.h
+new file mode 100644
+index 0000000..bfd6ef3
+--- /dev/null
++++ b/osfmk/arm64/jelly_plog.h
+@@ -0,0 +1,30 @@
++#ifndef _ARM64_JELLY_PLOG_H_
++#define _ARM64_JELLY_PLOG_H_
++
++#include <stdint.h>
++
++/*
++ * Unihertz Jelly Star (MediaTek MT6789) board constants, used when the SWEET
++ * kernel is built with JELLY_STAR=1 (makedefs/MakeInc.def).
++ */
++#define JELLY_FB_PA             0xffb0c000ULL   /* LK framebuffer (atag,videolfb) */
++#define JELLY_FB_BLOCK_PA       0xfe000000ULL   /* 32 MiB L2 block holding it */
++#define JELLY_FB_WIDTH          480u
++#define JELLY_FB_HEIGHT         854u
++#define JELLY_FB_STRIDE_PX      480u
++
++#define JELLY_PLOG_ZONE_PA      0x4811f000ULL   /* ramoops console zone */
++#define JELLY_PLOG_ZONE_SIZE    0x40000u
++#define JELLY_PLOG_BLOCK_PA     0x48000000ULL   /* 32 MiB L2 block holding it */
++
++#if defined(SWEET) && defined(JELLY_STAR)
++void jelly_plog_putc(char c);
++void jelly_plog_string(const char *s);
++void jelly_plog_relocate(uint64_t block_va);
++#else
++static inline void jelly_plog_putc(char c) { (void)c; }
++static inline void jelly_plog_string(const char *s) { (void)s; }
++static inline void jelly_plog_relocate(uint64_t block_va) { (void)block_va; }
++#endif
++
++#endif /* _ARM64_JELLY_PLOG_H_ */
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 9fd1cb9..0737406 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -515,14 +515,20 @@ LEXT(start_first_cpu)
+ 
+ #if defined(SWEET)
+ 	/* Stage 0: white 64x32 band, no stack or page tables needed. */
+-#if defined(TOPAZ_4K)
++#if defined(JELLY_STAR)
++	MOV64	x0, (0xffb0c000 + 800 * 1920)	/* Jelly Star LK framebuffer, 480 px */
++#elif defined(TOPAZ_4K)
+ 	MOV64	x0, (0x5c000000 + 2368 * 4320)	/* topaz splash framebuffer */
+ #else
+ 	MOV64	x0, (0x9c000000 + 2368 * 4320)
+ #endif
+ 	mov		w1, #-1
+ 	mov		x2, #32
++#if defined(JELLY_STAR)
++	mov		x4, #1920
++#else
+ 	mov		x4, #4320
++#endif
+ Lsweet_mark_row:
+ 	mov		x3, #64
+ 	mov		x5, x0
+@@ -712,13 +718,27 @@ Ltopaz_fb_block:
+ 	 * SWEET uses 16K pages and all bring-up RAM is below 4GB, so the first
+ 	 * V=P L2 page is bootstrap_pagetables + 2*PGBYTES.
+ 	 */
++#if defined(JELLY_STAR)
++	/* Jelly Star: framebuffer block (0xfe000000, holds 0xffb0c000) ... */
++	MOV64	x10, 0xfe000000
++#else
+ 	MOV64	x10, 0x9c000000
++#endif
+ 	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
+ 	orr		x11, x11, x10
+ 	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
+ 	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
+ 	add		x13, x25, #(2 * PGBYTES)
+ 	str		x11, [x13, x12, lsl #TTE_SHIFT]
++#if defined(JELLY_STAR)
++	/* ... and the ramoops block (0x48000000, holds the 0x4811f000 log zone). */
++	MOV64	x10, 0x48000000
++	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
++	orr		x11, x11, x10
++	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
++	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
++	str		x11, [x13, x12, lsl #TTE_SHIFT]
++#endif
+ #endif
+ 
+ 	/* Ensure TTEs are visible */
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 9429767..393715d 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -11,16 +11,26 @@
+ #include <stdint.h>
+ #include <kern/misc_protos.h>
+ 
+-#if defined(TOPAZ_4K)
++#include <arm64/jelly_plog.h>
++#if defined(JELLY_STAR)
++static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)JELLY_FB_PA;  /* Jelly Star LK fb */
++#elif defined(TOPAZ_4K)
+ static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x5c000000;  /* topaz splash */
+ #else
+ static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x9c000000;
+ #endif
+ #define EARLY_FB early_fb
++#if defined(JELLY_STAR)
++#define EARLY_WIDTH JELLY_FB_WIDTH
++#define EARLY_HEIGHT JELLY_FB_HEIGHT
++#define EARLY_STRIDE JELLY_FB_STRIDE_PX
++#define EARLY_SCALE 1u
++#else
+ #define EARLY_WIDTH 1080u
+ #define EARLY_HEIGHT 2400u
+ #define EARLY_STRIDE (4320u / 4)
+ #define EARLY_SCALE 2u
++#endif
+ #define EARLY_CELL_W (8u * EARLY_SCALE)
+ #define EARLY_CELL_H (16u * EARLY_SCALE)
+ #define EARLY_ROWS ((EARLY_HEIGHT - 32u) / EARLY_CELL_H)
+@@ -49,6 +59,7 @@ sweet_early_putc(char c)
+ 	if (early_disabled) {
+ 		return;
+ 	}
++	jelly_plog_putc(c);
+ 	if (!early_started) {
+ 		early_started = 1;
+ 		sweet_early_clear_row();
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index b0dad49..695eb78 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -41,6 +41,7 @@ osfmk/arm/arm_timer.c		standard
+ osfmk/arm/arm_init.c	optional config_pmap_ppl
+ osfmk/arm64/arm_vm_init.c	optional config_pmap_ppl
+ osfmk/arm64/sweet_early.c	standard
++osfmk/arm64/jelly_plog.c	standard
+ osfmk/arm64/arm64_hypercall.c	standard
+ osfmk/arm/io_map.c		standard
+ osfmk/arm64/loose_ends.c	standard
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 19f27cd..132158a 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -717,6 +717,7 @@ extern unsigned char iso_font[256 * 16];
+ #define FBCON_FG        0xffffffffu
+ #define FBCON_BG        0xff000000u
+ 
++#include <arm64/jelly_plog.h>
+ static volatile uint32_t *fbcon_base;
+ static uint32_t fbcon_width, fbcon_height, fbcon_stride;
+ static uint32_t fbcon_cols, fbcon_rows, fbcon_col, fbcon_row;
+@@ -761,6 +762,7 @@ fbcon_transmit_ready(void)
+ static void
+ fbcon_transmit_data(uint8_t c)
+ {
++	jelly_plog_putc((char)c);
+ 	if (c == '\r') {
+ 		fbcon_col = 0;
+ 		return;
