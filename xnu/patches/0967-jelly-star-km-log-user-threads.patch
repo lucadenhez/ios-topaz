@@ -1,0 +1,43 @@
+diff --git a/bsd/dev/arm/km.c b/bsd/dev/arm/km.c
+index fd7a94b..738a5ee 100644
+--- a/bsd/dev/arm/km.c
++++ b/bsd/dev/arm/km.c
+@@ -252,9 +252,18 @@ fallthrough:
+  *		assumptions here, this routine should be static (and
+  *		inlined, given there is only one call site).
+  */
++#if defined(JELLY_STAR)
++#include <arm64/jelly_plog.h>
++#endif
+ int
+ kmputc(__unused dev_t dev, char c)
+ {
++#if defined(JELLY_STAR)
++	/* /dev/console output that is not drawn still goes to the ramoops log. */
++	if (disableConsoleOutput || !initialized) {
++		jelly_plog_putc(c);
++	}
++#endif
+ 	if (!disableConsoleOutput && initialized) {
+ 		/* OCRNL */
+ 		if (c == '\n') {
+diff --git a/osfmk/arm64/jelly_diag.c b/osfmk/arm64/jelly_diag.c
+index 9127d09..3511b56 100644
+--- a/osfmk/arm64/jelly_diag.c
++++ b/osfmk/arm64/jelly_diag.c
+@@ -40,6 +40,15 @@ jelly_dump_threads(void)
+ 	lck_mtx_lock(&tasks_threads_lock);
+ 	queue_iterate(&threads, th, thread_t, threads) {
+ 		if (get_threadtask(th) != kernel_task) {
++			uint64_t upc = 0, ulr = 0;
++			if (th->machine.upcb != NULL) {
++				upc = get_saved_state_pc(th->machine.upcb);
++				ulr = get_saved_state_lr(th->machine.upcb);
++			}
++			printf("UT pid %d tid %llu st %#x ev %#llx hint %u pri %d upc %#llx ulr %#llx\n",
++			    task_pid(get_threadtask(th)), th->thread_id, th->state,
++			    (unsigned long long)th->wait_event, (unsigned)th->block_hint, th->sched_pri,
++			    upc, ulr);
+ 			continue;
+ 		}
+ 		uint64_t fp = 0, lr = 0;
