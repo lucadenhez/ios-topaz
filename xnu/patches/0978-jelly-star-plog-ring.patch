@@ -1,0 +1,111 @@
+diff --git a/osfmk/arm64/jelly_plog.c b/osfmk/arm64/jelly_plog.c
+index 3321cb1..11d1421 100644
+--- a/osfmk/arm64/jelly_plog.c
++++ b/osfmk/arm64/jelly_plog.c
+@@ -41,6 +41,7 @@ jelly_set_fb(uint64_t pa)
+ static volatile uint8_t *plog_zone = (volatile uint8_t *)(uintptr_t)JELLY_PLOG_ZONE_PA;
+ static uint32_t plog_pos;
+ static unsigned int plog_ready;
++static unsigned int plog_full;
+ 
+ static inline volatile uint32_t *
+ plog_hdr(unsigned int word)
+@@ -63,21 +64,81 @@ plog_start(void)
+ 	plog_ready = 1;
+ }
+ 
++static void
++plog_raw(char c)
++{
++	/*
++	 * Ring, like Linux ramoops: start = next write position, size = valid
++	 * bytes (saturates at the capacity); pstore re-orders a wrapped buffer.
++	 */
++	plog_zone[12u + plog_pos] = (uint8_t)c;
++	plog_pos++;
++	if (plog_pos >= PRZ_CAP) {
++		plog_pos = 0;
++		plog_full = 1;
++	}
++	*plog_hdr(1) = plog_pos;
++	*plog_hdr(2) = plog_full ? PRZ_CAP : plog_pos;
++}
++
++/* High-volume lines that crowd out the rest of a long run. */
++static const char *const plog_drop[] = {
++	"SWEET AKS:",
++	"exec xpcproxy",
++	"IOK ",
++	"SWEET Sandbox:",
++	"|SpringBoard| <CATransformLayer",
++	"|SpringBoard| 1969-",
++	"|backboardd| objc[",
++	"|backboardd| IOServiceMatchingfailed",
++	"|SpringBoard| objc[",
++};
++
++static char plog_line[200];
++static uint32_t plog_llen;
++
++static void
++plog_flush_line(void)
++{
++	for (uint32_t i = 0; i < plog_llen; i++) {
++		plog_raw(plog_line[i]);
++	}
++	plog_llen = 0;
++}
++
++static int
++plog_line_dropped(void)
++{
++	for (unsigned int k = 0; k < sizeof(plog_drop) / sizeof(plog_drop[0]); k++) {
++		const char *p = plog_drop[k];
++		uint32_t i = 0;
++		while (p[i] != '\0' && i < plog_llen && plog_line[i] == p[i]) {
++			i++;
++		}
++		if (p[i] == '\0') {
++			return 1;
++		}
++	}
++	return 0;
++}
++
+ void
+ jelly_plog_putc(char c)
+ {
+ 	if (!plog_ready) {
+ 		plog_start();
+ 	}
+-	if (plog_pos >= PRZ_CAP) {
+-		return;
+-	}
+-	plog_zone[12u + plog_pos] = (uint8_t)c;
+-	plog_pos++;
+-	*plog_hdr(1) = plog_pos;        /* start = write position */
+-	*plog_hdr(2) = plog_pos;        /* size = valid bytes */
++	/* Buffer one line so the filter can see its prefix. */
++	plog_line[plog_llen++] = c;
+ 	if (c == '\n') {
++		if (plog_line_dropped()) {
++			plog_llen = 0;
++		} else {
++			plog_flush_line();
++		}
+ 		__asm__ volatile ("dsb sy" ::: "memory");
++	} else if (plog_llen >= sizeof(plog_line)) {
++		plog_flush_line();
+ 	}
+ }
+ 
+@@ -87,6 +148,9 @@ jelly_plog_string(const char *s)
+ 	while (*s) {
+ 		jelly_plog_putc(*s++);
+ 	}
++	if (plog_llen != 0) {
++		plog_flush_line();      /* panic text without a trailing newline */
++	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ }
+ 
