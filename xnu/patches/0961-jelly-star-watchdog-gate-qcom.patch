@@ -1,0 +1,177 @@
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index 94c7552..c8e5d99 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -22,6 +22,9 @@ int
+ sweet_cpufreq_max(void)
+ {
+ 	int on = 1;
++#if defined(JELLY_STAR)
++	on = 0;  /* Jelly Star (MT6789): Qualcomm hardware absent */
++#endif
+ 	PE_parse_boot_argn("sweetcpufreq", &on, sizeof(on));
+ 	if (!on) {
+ 		return 0;
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 65970f9..118cb15 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -128,6 +128,9 @@ sweet_keys_init(void)
+ {
+ 	int enabled = 1;
+ 	thread_t thread;
++#if defined(JELLY_STAR)
++	enabled = 0;  /* Jelly Star (MT6789): Qualcomm hardware absent */
++#endif
+ 	if (keys_started) {
+ 		return;
+ 	}
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 370d18b..350e6e7 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -745,6 +745,9 @@ sweet_touch_init(void)
+ {
+ 	int enabled = 1;
+ 	thread_t thread;
++#if defined(JELLY_STAR)
++	enabled = 0;  /* Jelly Star (MT6789): Qualcomm hardware absent */
++#endif
+ 	if (st.started) {
+ 		return;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index ed9a0c7..a49a97a 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -437,6 +437,9 @@ SweetBattery::start(IOService *provider)
+ 	}
+ 	(void)sweet_cpufreq_max();
+ 	int real = 1;   /* topaz: real gauge by default; sweetbattery=0 for the static fallback */
++#if defined(JELLY_STAR)
++	real = 0;  /* Jelly Star (MT6789): Qualcomm hardware absent */
++#endif
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+ 	fReal = real == 1 && sweet_i2c1_init() == 0;
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 1d3ee17..ea27aa7 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -352,6 +352,19 @@ AppleCLCD::start(IOService *provider)
+ 		IOLog("SWEET FB: no vsync timer\n");
+ 		return false;
+ 	}
++#if defined(JELLY_STAR)
++	/*
++	 * Jelly Star (MT6789): no Qualcomm MDP, DSI, INTF or Adreno. LK's
++	 * framebuffer stays scanned out by the MediaTek display; present()
++	 * copies frames into it (fVig0 NULL: no direct scanout).
++	 */
++	fVig0 = NULL;
++	fCtl0 = NULL;
++	fDsi = NULL;
++	fDsiBuf = NULL;
++	fDsiBufPhys = 0;
++	IOLog("JELLY FB: dumb framebuffer (no MDP/DSI/GPU)\n");
++#else
+ 	fVig0 = (volatile uint32_t *)ml_io_map(0x05e05000, 0x1000);
+ 	fCtl0 = (volatile uint32_t *)ml_io_map(0x05e02000, 0x1000);
+ 	topaz_adreno_init();
+@@ -360,6 +373,7 @@ AppleCLCD::start(IOService *provider)
+ 	fDsiBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, page_size, 0x00000000fffff000ull);
+ 	fDsiBufPhys = fDsiBuf ? fDsiBuf->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
++#endif
+ 	fBlLock = IOLockAlloc();
+ 	fBlLevel = 0x133;                       /* panel init level (stock DT) */
+ 	fBlSent = ~0u;
+@@ -399,7 +413,11 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	OSSafeReleaseNULL(accel);
+ 	/* dpu sm6115 catalog: intf_1 at mdp+0x6a800, mdp at 0x5e01000 */
++#if defined(JELLY_STAR)
++	fIntf1 = NULL;
++#else
+ 	fIntf1 = (volatile uint32_t *)ml_io_map(0x05e6b000, 0x1000);
++#endif
+ 	if (fIntf1 != NULL) {
+ 		volatile uint32_t *r = fIntf1 + 0x800 / 4;
+ 		r[0x0a8 / 4] = 0x3;     /* FRAME_LINE_COUNT_EN */
+@@ -903,7 +921,7 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn)
+ 		sweet_hold_set(dropped, false);
+ 		uint64_t waited = mach_absolute_time(), wns = 0;  /* (present waits for the GPU too) */
+ 		present(rec);
+-		for (int t = 0; t < 250 && (fCtl0[0x18 / 4] & 0x20001) != 0; t++) {
++		for (int t = 0; fCtl0 != NULL && t < 250 && (fCtl0[0x18 / 4] & 0x20001) != 0; t++) {
+ 			IODelay(100);                           /* until the MDP has latched it */
+ 		}
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - waited, &wns);
+diff --git a/iokit/Kernel/arm/SweetWatchdog.cpp b/iokit/Kernel/arm/SweetWatchdog.cpp
+index 8f53742..4a49bec 100644
+--- a/iokit/Kernel/arm/SweetWatchdog.cpp
++++ b/iokit/Kernel/arm/SweetWatchdog.cpp
+@@ -23,6 +23,53 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <sys/proc.h>
++#if defined(JELLY_STAR)
++#include <kern/thread.h>
++
++/*
++ * Jelly Star (MT6789): the preloader leaves the TOPRGU watchdog
++ * (0x10007000, Linux mtk_wdt) running. Android's kernel restarts it; so
++ * does this thread (WDT_RESTART = 0x1971 every 4 s). If the kernel hangs or
++ * panics the thread stops and the watchdog resets the phone to Android.
++ */
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++#define JELLY_WDT_PA            0x10007000u
++#define JELLY_WDT_MODE          0x00u
++#define JELLY_WDT_LENGTH        0x04u
++#define JELLY_WDT_RESTART       0x08u
++#define JELLY_WDT_RESTART_KEY   0x1971u
++static volatile uint32_t *jelly_wdt;
++
++static void
++jelly_wdt_kick_main(void *arg __unused, wait_result_t wr __unused)
++{
++	for (;;) {
++		jelly_wdt[JELLY_WDT_RESTART / 4] = JELLY_WDT_RESTART_KEY;
++		IOSleep(4000);
++	}
++}
++
++static void
++jelly_wdt_start(void)
++{
++	thread_t thread;
++
++	if (jelly_wdt != NULL) {
++		return;
++	}
++	jelly_wdt = (volatile uint32_t *)ml_io_map(JELLY_WDT_PA, 0x1000);
++	if (jelly_wdt == NULL) {
++		IOLog("JELLY WDT: map failed\n");
++		return;
++	}
++	IOLog("JELLY WDT: mode %#x length %#x; kicking every 4 s\n",
++	    jelly_wdt[JELLY_WDT_MODE / 4], jelly_wdt[JELLY_WDT_LENGTH / 4]);
++	jelly_wdt[JELLY_WDT_RESTART / 4] = JELLY_WDT_RESTART_KEY;
++	if (kernel_thread_start(jelly_wdt_kick_main, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif
+ 
+ class IOWatchdog : public IOService {
+ 	OSDeclareDefaultStructors(IOWatchdog);
+@@ -46,6 +93,9 @@ IOWatchdog::start(IOService *provider)
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
++#if defined(JELLY_STAR)
++	jelly_wdt_start();
++#endif
+ 	setProperty(kIOUserClientClassKey, "IOWatchdogUserClient");
+ 	setProperty("IOPMUPrimary", 1ULL, 32);
+ 	registerService();
