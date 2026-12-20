@@ -1,8 +1,8 @@
 diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
-index 350e6e7..0d970c2 100644
+index 350e6e7..4fdddd1 100644
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
-@@ -740,19 +740,453 @@ out:
+@@ -740,19 +740,465 @@ out:
  	thread_block(THREAD_CONTINUE_NULL);
  }
  
@@ -94,6 +94,24 @@ index 350e6e7..0d970c2 100644
 +	__asm__ volatile("dsb osh" ::: "memory");
 +}
 +
++/* The data port is byte-wide: MediaTek's driver uses writeb/readb (a 16-bit
++ * access pushes or pops two FIFO entries). */
++static inline uint8_t
++jt_rd8(uint32_t off)
++{
++	uint8_t v = *(volatile uint8_t *)(jt.i2c + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++jt_wr8(uint32_t off, uint8_t v)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint8_t *)(jt.i2c + off) = v;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
 +static void
 +jt_dump(const char *why)
 +{
@@ -141,9 +159,9 @@ index 350e6e7..0d970c2 100644
 +	jt_wr(I2C_XFER_AUX, (uint16_t)nr);
 +	jt_wr(I2C_TRANSAC_LEN, 0x2);
 +	for (unsigned i = 0; i < nt; i++) {
-+		jt_wr(I2C_DATA_PORT, tx[i]);
++		jt_wr8(I2C_DATA_PORT, tx[i]);
 +	}
-+	jt_wr(I2C_START, 0x1);
++	jt_wr(I2C_START, 0x1 | (1u << 14));     /* TRANSAC_START | RS_MUL_TRIG */
 +	for (unsigned t = 0; t < 2000; t++) {           /* <= ~10 ms */
 +		st = jt_rd(I2C_INTR_STAT);
 +		if (st & (I2C_ST_COMP | I2C_ST_ACKERR | I2C_ST_HSNACK | I2C_ST_ARB)) {
@@ -163,10 +181,10 @@ index 350e6e7..0d970c2 100644
 +	}
 +	uint16_t fs = jt_rd(I2C_FIFO_STAT);
 +	for (unsigned i = 0; i < jt.rx_skip; i++) {
-+		(void)jt_rd(I2C_DATA_PORT);
++		(void)jt_rd8(I2C_DATA_PORT);
 +	}
 +	for (unsigned i = 0; i < nr; i++) {
-+		rx[i] = (uint8_t)jt_rd(I2C_DATA_PORT);
++		rx[i] = jt_rd8(I2C_DATA_PORT);
 +	}
 +	if (jt.xfers++ < 12) {
 +		printf("JELLY TOUCH: xfer %u+%u stat %#x fifo %#x -> %#x rx %02x %02x %02x %02x %02x %02x %02x %02x\n",
@@ -257,10 +275,10 @@ index 350e6e7..0d970c2 100644
 +	jt_wr(I2C_TRANSAC_LEN, 0x2);
 +	f0 = jt_rd(I2C_FIFO_STAT);
 +	for (unsigned i = 0; i < 4; i++) {
-+		jt_wr(I2C_DATA_PORT, a[i]);
++		jt_wr8(I2C_DATA_PORT, a[i]);
 +	}
 +	uint16_t fw = jt_rd(I2C_FIFO_STAT);
-+	jt_wr(I2C_START, 0x1);
++	jt_wr(I2C_START, 0x1 | (1u << 14));     /* TRANSAC_START | RS_MUL_TRIG */
 +	for (unsigned t = 0; t < 2000; t++) {
 +		st = jt_rd(I2C_INTR_STAT);
 +		if (st & (I2C_ST_COMP | I2C_ST_ACKERR | I2C_ST_HSNACK | I2C_ST_ARB)) {
@@ -272,18 +290,10 @@ index 350e6e7..0d970c2 100644
 +	jt_wr(I2C_INTR_STAT, I2C_ST_ALL);
 +	f1 = jt_rd(I2C_FIFO_STAT);
 +	for (unsigned i = 0; i < 8; i++) {
-+		e8[i] = (uint8_t)jt_rd(I2C_DATA_PORT);
++		e8[i] = jt_rd8(I2C_DATA_PORT);
 +	}
 +	printf("JELLY TOUCH: fifo probe stat %#x fifo clr %#x wr %#x done %#x after %#x entries %02x %02x %02x %02x %02x %02x %02x %02x\n",
 +	    st, f0, fw, f1, jt_rd(I2C_FIFO_STAT), e8[0], e8[1], e8[2], e8[3], e8[4], e8[5], e8[6], e8[7]);
-+	for (unsigned k = 0; k <= 4; k++) {
-+		if (e8[k] == 'C' && e8[k + 1] == 'H' && e8[k + 2] == 'S' && e8[k + 3] == 'C') {
-+			jt.rx_skip = k;
-+			jt.chunk = k >= 4 ? 4 : 8 - k;
-+			printf("JELLY TOUCH: signature at FIFO entry %u: skip %u, chunk %u\n", k, jt.rx_skip, jt.chunk);
-+			break;
-+		}
-+	}
 +	jt_hw_init();
 +}
 +
@@ -294,7 +304,9 @@ index 350e6e7..0d970c2 100644
 +	jt.slave_reg = I2C_SLAVE_V3;    /* v2's 0x04 does not hold the address (read back 0x3a61) */
 +	jt_hw_init();
 +	for (unsigned t = 0; t < tries; t++) {
-+		jt_fifo_probe();
++		if (t == 0) {
++			jt_fifo_probe();
++		}
 +		int e = jt_read(0x20000018, sig, 4);
 +		if (t < 4 || t + 1 == tries || (e == 0 && sig[0] == 'C')) {
 +			printf("JELLY TOUCH: signature try %u: err %d %02x %02x %02x %02x\n",
@@ -353,7 +365,7 @@ index 350e6e7..0d970c2 100644
 +		goto out;
 +	}
 +	jt.rx_skip = 0;
-+	jt.chunk = 4;   /* safe for a shared 8-entry FIFO until the probe says otherwise */
++	jt.chunk = 16;  /* mt6983_compat.fifo_size (vendor i2c-mt65xx) */
 +	jt_gpio_state(JT_PIN_RST, &mode, &dir, &dout, &din);
 +	printf("JELLY TOUCH: rst GPIO%d mode %u dir %u out %u in %u\n", JT_PIN_RST, mode, dir, dout, din);
 +	jt_gpio_state(JT_PIN_INT, &mode, &dir, &dout, &din);
