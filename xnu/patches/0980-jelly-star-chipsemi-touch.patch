@@ -1,8 +1,8 @@
 diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
-index 350e6e7..3c598b5 100644
+index 350e6e7..0d970c2 100644
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
-@@ -740,19 +740,392 @@ out:
+@@ -740,19 +740,453 @@ out:
  	thread_block(THREAD_CONTINUE_NULL);
  }
  
@@ -75,6 +75,7 @@ index 350e6e7..3c598b5 100644
 +	bool down[JT_FINGERS];
 +	int x[JT_FINGERS], y[JT_FINGERS];
 +	uint32_t ok, bad_sum, errors, events, xfers;
++	unsigned rx_skip, chunk;    /* FIFO entries before the read data; max read per transfer */
 +} jt;
 +
 +static inline uint16_t
@@ -161,6 +162,9 @@ index 350e6e7..3c598b5 100644
 +		return (st & I2C_ST_COMP) ? -1 : -2;
 +	}
 +	uint16_t fs = jt_rd(I2C_FIFO_STAT);
++	for (unsigned i = 0; i < jt.rx_skip; i++) {
++		(void)jt_rd(I2C_DATA_PORT);
++	}
 +	for (unsigned i = 0; i < nr; i++) {
 +		rx[i] = (uint8_t)jt_rd(I2C_DATA_PORT);
 +	}
@@ -176,7 +180,7 @@ index 350e6e7..3c598b5 100644
 +jt_read(uint32_t addr, uint8_t *buf, unsigned len)
 +{
 +	while (len > 0) {
-+		unsigned n = len > 8 ? 8 : len;
++		unsigned n = len > jt.chunk ? jt.chunk : len;
 +		uint8_t a[4] = { (uint8_t)(addr >> 24), (uint8_t)(addr >> 16), (uint8_t)(addr >> 8), (uint8_t)addr };
 +		int e = jt_wrrd(a, 4, buf, n);
 +		if (e) {
@@ -233,6 +237,56 @@ index 350e6e7..3c598b5 100644
 +	printf("JELLY TOUCH: reset pulse done: rst mode %u dir %u out %u in %u\n", mode, dir, dout, din);
 +}
 +
++/*
++ * Where do read bytes land in the FIFO? One write(4)+read(4) of the
++ * signature, then dump 8 DATA_PORT entries. Shared 8-entry FIFO: data at
++ * entries 4..7; separate RX FIFO: at 0..3.
++ */
++static void
++jt_fifo_probe(void)
++{
++	uint8_t a[4] = { 0x20, 0x00, 0x00, 0x18 }, e8[8];
++	uint16_t st = 0, f0, f1;
++	jt_wr(I2C_CONTROL, I2C_CTL_ACKDET | I2C_CTL_CLKEXT | I2C_CTL_DIRCHG | I2C_CTL_RS);
++	jt_wr(jt.slave_reg, JT_ADDR << 1);
++	jt_wr(I2C_INTR_STAT, I2C_ST_ALL);
++	jt_wr(I2C_FIFO_CLR, 0x1);
++	jt_wr(I2C_INTR_MASK, I2C_ST_ALL);
++	jt_wr(I2C_XFER_LEN, 4);
++	jt_wr(I2C_XFER_AUX, 4);
++	jt_wr(I2C_TRANSAC_LEN, 0x2);
++	f0 = jt_rd(I2C_FIFO_STAT);
++	for (unsigned i = 0; i < 4; i++) {
++		jt_wr(I2C_DATA_PORT, a[i]);
++	}
++	uint16_t fw = jt_rd(I2C_FIFO_STAT);
++	jt_wr(I2C_START, 0x1);
++	for (unsigned t = 0; t < 2000; t++) {
++		st = jt_rd(I2C_INTR_STAT);
++		if (st & (I2C_ST_COMP | I2C_ST_ACKERR | I2C_ST_HSNACK | I2C_ST_ARB)) {
++			break;
++		}
++		delay(5);
++	}
++	jt_wr(I2C_INTR_MASK, 0);
++	jt_wr(I2C_INTR_STAT, I2C_ST_ALL);
++	f1 = jt_rd(I2C_FIFO_STAT);
++	for (unsigned i = 0; i < 8; i++) {
++		e8[i] = (uint8_t)jt_rd(I2C_DATA_PORT);
++	}
++	printf("JELLY TOUCH: fifo probe stat %#x fifo clr %#x wr %#x done %#x after %#x entries %02x %02x %02x %02x %02x %02x %02x %02x\n",
++	    st, f0, fw, f1, jt_rd(I2C_FIFO_STAT), e8[0], e8[1], e8[2], e8[3], e8[4], e8[5], e8[6], e8[7]);
++	for (unsigned k = 0; k <= 4; k++) {
++		if (e8[k] == 'C' && e8[k + 1] == 'H' && e8[k + 2] == 'S' && e8[k + 3] == 'C') {
++			jt.rx_skip = k;
++			jt.chunk = k >= 4 ? 4 : 8 - k;
++			printf("JELLY TOUCH: signature at FIFO entry %u: skip %u, chunk %u\n", k, jt.rx_skip, jt.chunk);
++			break;
++		}
++	}
++	jt_hw_init();
++}
++
 +static int
 +jt_probe(unsigned tries)
 +{
@@ -240,6 +294,7 @@ index 350e6e7..3c598b5 100644
 +	jt.slave_reg = I2C_SLAVE_V3;    /* v2's 0x04 does not hold the address (read back 0x3a61) */
 +	jt_hw_init();
 +	for (unsigned t = 0; t < tries; t++) {
++		jt_fifo_probe();
 +		int e = jt_read(0x20000018, sig, 4);
 +		if (t < 4 || t + 1 == tries || (e == 0 && sig[0] == 'C')) {
 +			printf("JELLY TOUCH: signature try %u: err %d %02x %02x %02x %02x\n",
@@ -297,6 +352,8 @@ index 350e6e7..3c598b5 100644
 +		printf("JELLY TOUCH: MMIO mapping failed\n");
 +		goto out;
 +	}
++	jt.rx_skip = 0;
++	jt.chunk = 4;   /* safe for a shared 8-entry FIFO until the probe says otherwise */
 +	jt_gpio_state(JT_PIN_RST, &mode, &dir, &dout, &din);
 +	printf("JELLY TOUCH: rst GPIO%d mode %u dir %u out %u in %u\n", JT_PIN_RST, mode, dir, dout, din);
 +	jt_gpio_state(JT_PIN_INT, &mode, &dir, &dout, &din);
@@ -311,7 +368,7 @@ index 350e6e7..3c598b5 100644
 +	}
 +	printf("JELLY TOUCH: CHSC found (slave reg %#x), polling every 10 ms\n", jt.slave_reg);
 +	for (uint32_t polls = 0;; polls++) {
-+		uint8_t r[28];
++		uint8_t r[28] = { 0 };
 +		int e = jt_read(0x2000002c, r, 8);
 +		if (e == 0 && r[0] == 0xff && r[1] >= 2 && r[1] <= JT_FINGERS) {
 +			e = jt_read(0x20000034, r + 8, 20);
@@ -362,9 +419,13 @@ index 350e6e7..3c598b5 100644
 +				}
 +			}
 +		}
-+		if ((polls % 6000) == 0) {
-+			printf("JELLY TOUCH: polls %u ok %u bad %u errors %u events %u\n",
-+			    polls, jt.ok, jt.bad_sum, jt.errors, jt.events);
++		if ((polls % 3000) == 0) {
++			printf("JELLY TOUCH: polls %u ok %u bad %u errors %u events %u skip %u chunk %u last %02x %02x %02x %02x %02x %02x %02x %02x .. %02x\n",
++			    polls, jt.ok, jt.bad_sum, jt.errors, jt.events, jt.rx_skip, jt.chunk,
++			    r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[27]);
++			if (jt.ok == 0) {
++				jt_fifo_probe();
++			}
 +		}
 +		touch_wait(10);
 +	}
