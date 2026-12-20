@@ -1,0 +1,152 @@
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 4fdddd1..f88c4f7 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -763,8 +763,7 @@ out:
+ #define JT_PIN_INT      9
+ #define JT_PANEL_W      480
+ #define JT_PANEL_H      854
+-#define JT_LOGICAL_W    1125
+-#define JT_LOGICAL_H    2436
++static int jt_logical_w = 1125, jt_logical_h = 2436;  /* jellydisp=8: 750x1334 */
+ #define JT_FINGERS      5
+ 
+ /* i2c-mt65xx register offsets (v2 and v3 differ only in SLAVE_ADDR) */
+@@ -1059,10 +1058,10 @@ jt_point(int id, bool down, int px, int py)
+ {
+ 	/* Panel pixels -> the presented 1125x2436 display, as drawn by
+ 	 * SweetFramebuffer (scaled to the panel height, centred). */
+-	int pw = JT_LOGICAL_W * JT_PANEL_H / JT_LOGICAL_H;      /* 394 */
++	int pw = jt_logical_w * JT_PANEL_H / jt_logical_h;      /* 394, or 480 */
+ 	int ox = (JT_PANEL_W - pw) / 2;
+-	int lx = (px - ox) * JT_LOGICAL_W / pw;
+-	int ly = py * JT_LOGICAL_H / JT_PANEL_H;
++	int lx = (px - ox) * jt_logical_w / pw;
++	int ly = py * jt_logical_h / JT_PANEL_H;
+ 	if (id < 0 || id >= JT_FINGERS) {
+ 		return;
+ 	}
+@@ -1090,7 +1089,15 @@ jt_thread(void *arg, wait_result_t result)
+ 	(void)arg;
+ 	(void)result;
+ 	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
+-	printf("JELLY TOUCH: starting in %u s\n", delay_s);
++	{
++		uint32_t jd = 0;
++		(void)PE_parse_boot_argn("jellydisp", &jd, sizeof(jd));
++		if (jd == 8) {
++			jt_logical_w = 750;
++			jt_logical_h = 1334;
++		}
++	}
++	printf("JELLY TOUCH: starting in %u s (display %dx%d)\n", delay_s, jt_logical_w, jt_logical_h);
+ 	touch_wait(delay_s * 1000u);
+ 	jt.i2c = ml_io_map(JT_I2C_PA, 0x1000);
+ 	jt.gpio = ml_io_map(JT_GPIO_PA, 0x1000);
+@@ -1173,7 +1180,15 @@ jt_thread(void *arg, wait_result_t result)
+ 				jt_fifo_probe();
+ 			}
+ 		}
+-		touch_wait(10);
++		{
++			/* 100 Hz while a finger is down, 40 Hz when idle (each poll is a
++			 * busy-waited I2C transfer of ~1 ms). */
++			bool any = false;
++			for (int id = 0; id < JT_FINGERS; id++) {
++				any |= jt.down[id];
++			}
++			touch_wait(any ? 10 : 25);
++		}
+ 	}
+ out:
+ 	thread_terminate(current_thread());
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index b0573ea..16ebaa2 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -410,9 +410,21 @@ AppleCLCD::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+-	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
+-		fLogicalW = SWEET_FB_LOGICAL_W;
+-		fLogicalH = SWEET_FB_LOGICAL_H;
++	uint32_t logicalW = SWEET_FB_LOGICAL_W, logicalH = SWEET_FB_LOGICAL_H;
++#if defined(JELLY_STAR)
++	{
++		/* jellydisp=8: iPhone 8 (750x1334 @2x, the panel's 16:9 shape) */
++		uint32_t jd = 0;
++		PE_parse_boot_argn("jellydisp", &jd, sizeof(jd));
++		if (jd == 8) {
++			logicalW = 750;
++			logicalH = 1334;
++		}
++	}
++#endif
++	if (!native && fWidth <= logicalW && fHeight <= logicalH) {
++		fLogicalW = logicalW;
++		fLogicalH = logicalH;
+ 	}
+ 	/* x rounded down to 4 pixels: the panel window must start 16-byte aligned (MDP fetch) */
+ 	fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
+@@ -1559,20 +1571,36 @@ AppleCLCD::present(const uint8_t *rec)
+ 			}
+ 			if (src != 0 && bpe == 4 && s->elementWidth == 1 && s->elementHeight == 1 &&
+ 			    RW > 0 && RH > 0 && X1 > X0 && Y1 > Y0 && sx >= 0 && sy >= 0) {
++				/*
++				 * Downscale with a 2x2 box filter (nearest neighbour made
++				 * text jagged); the second row/column is the next source
++				 * pixel, clamped to the surface.
++				 */
+ 				for (int64_t Y = Y0; Y < Y1; Y++) {
+ 					int64_t syy = sy + (Y - RY0) * ah / RH;
+ 					if (syy >= (int64_t)s->height) {
+ 						break;
+ 					}
+ 					uint64_t rowoff = (uint64_t)s->offset + (uint64_t)syy * s->bytesPerRow;
++					uint64_t rowoff2 = rowoff;
++					if (syy + 1 < (int64_t)s->height &&
++					    rowoff + s->bytesPerRow + (uint64_t)s->width * 4 <= len) {
++						rowoff2 = rowoff + s->bytesPerRow;
++					}
+ 					uint32_t *drow = (uint32_t *)(dst + (uint64_t)Y * fRowBytes);
+ 					const uint32_t *srow = (const uint32_t *)(src + rowoff);
++					const uint32_t *srow2 = (const uint32_t *)(src + rowoff2);
+ 					for (int64_t X = X0; X < X1; X++) {
+ 						int64_t sxx = sx + (X - RX0) * aw / RW;
+ 						if (sxx >= (int64_t)s->width || rowoff + (uint64_t)sxx * 4 + 4 > len) {
+ 							break;
+ 						}
+-						drow[X] = jelly_pix(srow[sxx] | 0xff000000u);
++						int64_t sx2 = sxx + 1 < (int64_t)s->width ? sxx + 1 : sxx;
++						uint32_t p0 = srow[sxx], p1 = srow[sx2], p2 = srow2[sxx], p3 = srow2[sx2];
++						uint32_t t0 = ((p0 & 0xfefefefeu) >> 1) + ((p1 & 0xfefefefeu) >> 1);
++						uint32_t t1 = ((p2 & 0xfefefefeu) >> 1) + ((p3 & 0xfefefefeu) >> 1);
++						uint32_t v = ((t0 & 0xfefefefeu) >> 1) + ((t1 & 0xfefefefeu) >> 1);
++						drow[X] = jelly_pix(v | 0xff000000u);
+ 					}
+ 				}
+ 			}
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 73c7937..627078e 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -439,9 +439,17 @@ SweetHIDTouch::start(IOService *provider)
+ 	fOffX = ((fLogicalW - 1080) / 2) & ~3;           /* as SweetFramebuffer.cpp */
+ 	fOffY = (fLogicalH - 2400) / 2;
+ #if defined(JELLY_STAR)
+-	/* bsd/dev/sweet_touch.c reports presented-display (1125x2436) coordinates */
++	/* bsd/dev/sweet_touch.c reports presented-display coordinates */
+ 	fOffX = 0;
+ 	fOffY = 0;
++	{
++		uint32_t jd = 0;
++		PE_parse_boot_argn("jellydisp", &jd, sizeof(jd));
++		if (jd == 8) {
++			fLogicalW = 750;
++			fLogicalH = 1334;
++		}
++	}
+ #endif
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
